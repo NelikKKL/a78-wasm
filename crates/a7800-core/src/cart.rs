@@ -1,7 +1,8 @@
 //! Картриджи: формат .a78 (заголовок 128 байт) и "сырые" образы без заголовка.
 //!
 //! Схемы банков:
-//! - **Linear** — до 48 КБ, ROM прижата к концу адресного пространства;
+//! - **Linear** — до 64 КБ без банков, ROM прижата к концу адресного пространства
+//!   (у 64 КБ первые 16 КБ файла недоступны: на $4000 лежит файл со смещения $4000 — Donkey Kong, Desert Falcon);
 //! - **SuperGame** — банки по 16 КБ: на $8000 переключаемый (запись в $8000–$BFFF),
 //!   на $C000 всегда последний, на $4000 предпоследний (или RAM); размеры 64, 128, 256 КБ…;
 //! - **SuperGame9** — 144 КБ: первые 16 КБ неподвижны на $4000, дальше 8 банков (Alien Brigade, Crossbow);
@@ -15,6 +16,8 @@
 //! Не поддерживаются (картридж отвергается с понятной ошибкой): SOUPER, banksets.
 
 use std::fmt;
+
+use crate::db::{self, Known};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
@@ -66,6 +69,12 @@ pub struct Cartridge {
     pub pokey_at: Vec<u16>,
     /// `true` — схема банков определена по содержимому образа, а не по заголовку.
     pub auto_detected: bool,
+    /// `true` — POKEY найден по коду игры (записи в его регистры), а не по заголовку.
+    pub pokey_auto: bool,
+    /// `true` — картридж опознан по базе (CRC32 образа): схема, RAM, POKEY и регион точные.
+    pub known: bool,
+    /// Игре нужен световой пистолет (пока не поддерживается).
+    pub gun: bool,
     rom: Vec<u8>,
     ram: Vec<u8>,
     /// Зеркальная RAM: нечётные страницы повторяют чётные.
@@ -212,13 +221,54 @@ fn looks_like_activision(rom: &[u8]) -> bool {
     activision && !supergame
 }
 
+/// SuperGame выбирает банк записью номера (0–7) в $8000–$BFFF: `LDA/LDX/LDY #n ; STA/STX/STY $8000` или `$BFFF`.
+fn has_supergame_switch(rom: &[u8]) -> bool {
+    rom.windows(5).any(|w| {
+        matches!(w[0], 0xA9 | 0xA2 | 0xA0)
+            && w[1] <= 7
+            && matches!(w[2], 0x8D | 0x8E | 0x8C)
+            && matches!(w[3], 0x00 | 0xFF)
+            && (0x80..=0xBF).contains(&w[4])
+    })
+}
+
+/// Ищет в коде инициализацию POKEY: записи в AUDCTL (+8) и SKCTL (+$F) одного и того же окна.
+/// Нужны обе записи сразу — отдельный адрес может быть и обычной переменной в RAM.
+fn scan_pokey(rom: &[u8], mapper: Mapper) -> Vec<u16> {
+    let writes = |lo: u8, hi: u8| {
+        rom.windows(3)
+            .any(|w| matches!(w[0], 0x8D | 0x8E | 0x8C) && w[1] == lo && w[2] == hi)
+    };
+    let both = |base: u16| writes((base & 0xFF) as u8 + 0x08, (base >> 8) as u8) && writes((base & 0xFF) as u8 + 0x0F, (base >> 8) as u8);
+    let mut found = Vec::new();
+    // на $4000 POKEY возможен только там, где нет ROM
+    let rom_at_4000 = mapper == Mapper::Linear && rom.len() > 0x8000;
+    if !rom_at_4000 && matches!(mapper, Mapper::Linear | Mapper::SuperGame) && both(0x4000) {
+        found.push(0x4000);
+    }
+    for base in [0x0450u16, 0x0440, 0x0800] {
+        if both(base) {
+            found.push(base);
+        }
+    }
+    found
+}
+
 /// Выбирает схему банков для образа без указаний в заголовке.
 pub fn detect_mapper(rom: &[u8]) -> Result<Mapper, LoadError> {
     let len = rom.len();
     match len {
         0..=0xC000 => Ok(Mapper::Linear),
         0x24000 => Ok(Mapper::SuperGame9),
-        0x10000 => Ok(if has_absolute_switch(rom) { Mapper::Absolute } else { Mapper::SuperGame }),
+        // 64 КБ: F-18 Hornet (Absolute) и редкие SuperGame выбирают банк записью;
+        // остальные (Donkey Kong, Donkey Kong Jr., Desert Falcon) — просто ROM без банков
+        0x10000 => Ok(if has_absolute_switch(rom) {
+            Mapper::Absolute
+        } else if has_supergame_switch(rom) {
+            Mapper::SuperGame
+        } else {
+            Mapper::Linear
+        }),
         0x20000 => Ok(if looks_like_activision(rom) { Mapper::Activision } else { Mapper::SuperGame }),
         n if n % 0x4000 == 0 => Ok(Mapper::SuperGame),
         n => Err(LoadError::Unsupported(format!(
@@ -229,6 +279,26 @@ pub fn detect_mapper(rom: &[u8]) -> Result<Mapper, LoadError> {
 
 impl Cartridge {
     pub fn from_bytes(data: &[u8]) -> Result<Self, LoadError> {
+        Self::load(data, &db::lookup)
+    }
+
+    /// Собирает картридж по записи базы (CRC32 образа уже совпал).
+    pub fn from_known(rom: Vec<u8>, k: Known) -> Result<Self, LoadError> {
+        let ram = match k.ram_kb {
+            0 => RamKind::None,
+            8 => RamKind::Mirror,
+            _ => RamKind::Plain,
+        };
+        let pokey_at = if k.pokey != 0 { vec![k.pokey] } else { Vec::new() };
+        let mut cart = Self::build(k.title.to_string(), rom, k.mapper, ram, pokey_at, false)?;
+        cart.pal = k.pal;
+        cart.gun = k.gun;
+        cart.known = true;
+        Ok(cart)
+    }
+
+    /// Загрузка с подменяемым поиском по базе (чтобы проверять разбор без настоящих ROM).
+    fn load(data: &[u8], lookup: &dyn Fn(&[u8]) -> Option<Known>) -> Result<Self, LoadError> {
         if data.is_empty() {
             return Err(LoadError::Empty);
         }
@@ -254,6 +324,18 @@ impl Cartridge {
                 hw_from_v3(u16::from_be_bytes([data[53], data[54]]), rom.len())?
             };
 
+            // Заголовок ничего не сообщает о железе — смотрим в базу по CRC32 образа
+            if hw.mapper.is_none() && hw.ram == RamKind::None && hw.pokey_at.is_empty() {
+                if let Some(k) = lookup(rom.as_slice()) {
+                    let mut cart = Self::from_known(rom, k)?;
+                    if !title.is_empty() {
+                        cart.title = title;
+                    }
+                    cart.pal |= pal;
+                    return Ok(cart);
+                }
+            }
+
             let (mapper, auto_detected) = match hw.mapper {
                 // Заголовок говорит "без банков", но ROM слишком велик — определяем сами
                 Some(Mapper::Linear) | None if rom.len() > 0xC000 => (detect_mapper(&rom)?, true),
@@ -266,10 +348,17 @@ impl Cartridge {
             return Ok(cart);
         }
 
-        // Образ без заголовка
+        // Образ без заголовка: сначала база, затем эвристики по размеру и коду
+        if let Some(k) = lookup(data) {
+            return Self::from_known(data.to_vec(), k);
+        }
         let mapper = detect_mapper(data)?;
         let auto_detected = mapper != Mapper::Linear;
-        Self::build(String::new(), data.to_vec(), mapper, RamKind::None, Vec::new(), auto_detected)
+        let pokey_at = scan_pokey(data, mapper);
+        let pokey_auto = !pokey_at.is_empty();
+        let mut cart = Self::build(String::new(), data.to_vec(), mapper, RamKind::None, pokey_at, auto_detected)?;
+        cart.pokey_auto = pokey_auto;
+        Ok(cart)
     }
 
     fn build(
@@ -286,7 +375,7 @@ impl Cartridge {
         // SuperGame на 144 КБ — это схема "9 банков"
         let mapper = if mapper == Mapper::SuperGame && rom.len() == 0x24000 { Mapper::SuperGame9 } else { mapper };
         match mapper {
-            Mapper::Linear if rom.len() > 0xC000 => {
+            Mapper::Linear if rom.len() > 0x10000 => {
                 return Err(LoadError::Unsupported(format!(
                     "ROM {} КБ без банкинга не поместится в адресное пространство",
                     rom.len() / 1024
@@ -305,6 +394,9 @@ impl Cartridge {
             mapper,
             pokey_at,
             auto_detected,
+            pokey_auto: false,
+            known: false,
+            gun: false,
             rom,
             ram: if ram != RamKind::None { vec![0; 0x4000] } else { Vec::new() },
             ram_mirror: ram == RamKind::Mirror,
@@ -323,6 +415,9 @@ impl Cartridge {
     /// Короткое описание для отладочной панели.
     pub fn describe(&self) -> String {
         let mut s = format!("{}, {} КБ", self.mapper.name(), self.rom.len() / 1024);
+        if self.known {
+            s.push_str(" (по базе картриджей)");
+        }
         if self.auto_detected {
             s.push_str(" (определено автоматически)");
         }
@@ -338,8 +433,14 @@ impl Cartridge {
         for a in &self.pokey_at {
             s.push_str(&format!(", POKEY ${a:04X}"));
         }
+        if self.pokey_auto {
+            s.push_str(" (найден по коду)");
+        }
         if self.pal {
             s.push_str(", PAL");
+        }
+        if self.gun {
+            s.push_str(", нужен световой пистолет (пока не поддерживается)");
         }
         s
     }
@@ -534,10 +635,94 @@ mod tests {
     fn raw_sizes_are_mapped_sensibly() {
         assert_eq!(Cartridge::from_bytes(&banked(2)).unwrap().mapper, Mapper::Linear);
         assert_eq!(Cartridge::from_bytes(&banked(3)).unwrap().mapper, Mapper::Linear); // 48 КБ
-        assert_eq!(Cartridge::from_bytes(&banked(4)).unwrap().mapper, Mapper::SuperGame); // 64 КБ
+        assert_eq!(Cartridge::from_bytes(&banked(4)).unwrap().mapper, Mapper::Linear); // 64 КБ без банков
         assert_eq!(Cartridge::from_bytes(&banked(16)).unwrap().mapper, Mapper::SuperGame); // 256 КБ
         assert_eq!(Cartridge::from_bytes(&banked(9)).unwrap().mapper, Mapper::SuperGame9); // 144 КБ
         assert!(Cartridge::from_bytes(&vec![0u8; 100_000]).is_err());
+    }
+
+    fn fake_db(k: Known) -> impl Fn(&[u8]) -> Option<Known> {
+        move |_| Some(k)
+    }
+
+    const WINTER: Known = Known { title: "Winter Games (NTSC)", mapper: Mapper::SuperGame, ram_kb: 16, pokey: 0, pal: false, gun: false };
+
+    #[test]
+    fn headerless_image_found_in_db_gets_exact_hardware() {
+        let mut cart = Cartridge::load(&banked(8), &fake_db(WINTER)).unwrap();
+        assert!(cart.known && !cart.auto_detected);
+        assert_eq!(cart.title, "Winter Games (NTSC)");
+        assert_eq!(cart.mapper, Mapper::SuperGame);
+        cart.write(0x5866, 0x0C); // RAM есть с самого начала, а не появляется по записи
+        assert_eq!(cart.read(0x5866), 0x0C);
+        assert!(cart.describe().contains("по базе картриджей") && cart.describe().contains("RAM на $4000"));
+        assert!(!cart.describe().contains("автоматически по записи"));
+    }
+
+    #[test]
+    fn db_entry_sets_ram_kind_pokey_region_and_gun() {
+        let k = Known { title: "T", mapper: Mapper::SuperGame, ram_kb: 8, pokey: 0x0450, pal: true, gun: true };
+        let mut cart = Cartridge::load(&banked(8), &fake_db(k)).unwrap();
+        assert_eq!(cart.pokey_at, vec![0x0450]);
+        assert!(cart.pal && cart.gun);
+        cart.write(0x4000, 0x77);
+        assert_eq!(cart.read(0x4100), 0x77); // 8 КБ — зеркальная RAM
+        assert!(cart.describe().contains("световой пистолет"));
+    }
+
+    #[test]
+    fn header_without_hardware_info_falls_back_to_db_but_explicit_header_wins() {
+        // заголовок есть, но флаги нулевые — работает база; название берётся из заголовка
+        let cart = Cartridge::load(&a78(banked(8), 0), &fake_db(WINTER)).unwrap();
+        assert!(cart.known);
+        assert_eq!(cart.title, "Test");
+        assert_eq!(cart.mapper, Mapper::SuperGame);
+
+        // в заголовке явно указано SuperGame без RAM — верим заголовку, а не базе
+        let cart = Cartridge::load(&a78(banked(8), 0x0002), &fake_db(WINTER)).unwrap();
+        assert!(!cart.known);
+        assert!(!cart.describe().contains("RAM на $4000"));
+    }
+
+    #[test]
+    fn plain_64k_is_linear_like_donkey_kong() {
+        // файл на 64 КБ без переключения банков: $4000 — это файл со смещения $4000
+        let cart = Cartridge::from_bytes(&banked(4)).unwrap();
+        assert_eq!(cart.mapper, Mapper::Linear);
+        assert!(cart.auto_detected);
+        assert_eq!(cart.read(0x4000), 1);
+        assert_eq!(cart.read(0x8000), 2);
+        assert_eq!(cart.read(0xC000), 3);
+    }
+
+    #[test]
+    fn supergame_64k_is_detected_from_bank_write() {
+        let mut rom = banked(4);
+        rom[0x100..0x105].copy_from_slice(&[0xA9, 0x02, 0x8D, 0xFF, 0xBF]); // LDA #2 ; STA $BFFF
+        let mut cart = Cartridge::from_bytes(&rom).unwrap();
+        assert_eq!(cart.mapper, Mapper::SuperGame);
+        cart.write(0xBFFF, 2);
+        assert_eq!(cart.read(0x8000), 2);
+    }
+
+    #[test]
+    fn pokey_is_found_in_code_of_headerless_image() {
+        // 32 КБ без банков: инициализация POKEY на $4000 (STA $4008 и STA $400F)
+        let mut rom = vec![0xEAu8; 0x8000];
+        rom[0x10..0x16].copy_from_slice(&[0x8D, 0x08, 0x40, 0x8D, 0x0F, 0x40]);
+        let cart = Cartridge::from_bytes(&rom).unwrap();
+        assert_eq!(cart.pokey_at, vec![0x4000]);
+        assert!(cart.describe().contains("POKEY $4000") && cart.describe().contains("найден по коду"));
+
+        // только одна запись — это может быть переменная в RAM, POKEY не включаем
+        let mut rom = vec![0xEAu8; 0x8000];
+        rom[0x10..0x13].copy_from_slice(&[0x8D, 0x0F, 0x40]);
+        assert!(Cartridge::from_bytes(&rom).unwrap().pokey_at.is_empty());
+
+        // у 48-КБ образа на $4000 лежит ROM — POKEY там быть не может
+        let mut rom = vec![0xEAu8; 0xC000];
+        rom[0x10..0x16].copy_from_slice(&[0x8D, 0x08, 0x40, 0x8D, 0x0F, 0x40]);
+        assert!(Cartridge::from_bytes(&rom).unwrap().pokey_at.is_empty());
     }
 
     #[test]

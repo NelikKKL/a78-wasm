@@ -12,6 +12,9 @@
 //! - Ячейка с нулевым цветом прозрачна, если не включён режим Kangaroo.
 //!
 //! Тайминг: DMA считается в тактах MARIA (7.16 МГц), на один такт процессора их 4.
+//! Строка идёт так: 7 тактов процессора свободны, затем DMA (процессор остановлен), затем снова
+//! процессор. Видимые 320 пикселей выводятся в последние 320 тактов MARIA строки, поэтому запись
+//! в палитру, фон или CTRL посреди строки меняет только пиксели правее луча (`flush`).
 //!
 //! Линейная RAM двойная: пока MARIA строит строку N, на экран выводится строка N-1,
 //! поэтому картинка отстаёт от DMA на одну строку, а первая строка кадра пустая.
@@ -37,8 +40,8 @@ const MAX_DMA_CLOCKS: u32 = 426;
 /// Что произошло на строке.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LineInfo {
-    /// Сколько тактов процессора MARIA отобрала на DMA.
-    pub dma_cycles: u32,
+    /// Сколько тактов MARIA (7.16 МГц; на такт процессора их 4) процессор простоял на DMA.
+    pub dma_clocks: u32,
     /// Нужно ли выдать NMI (DLI).
     pub nmi: bool,
 }
@@ -62,6 +65,10 @@ pub struct Maria {
     cells: [u8; CELLS],
     /// Выводится на экран на текущей строке (построена на предыдущей).
     shown: [u8; CELLS],
+    /// Сколько пикселей текущей строки уже выведено на экран.
+    drawn_x: usize,
+    /// Записи процессора в регистры, которые вступят в силу после текущей инструкции.
+    pending: Vec<(u8, u8)>,
     /// Сколько раз использован недопустимый режим чтения (RM = 1).
     pub unsupported_bytes: u32,
     /// (RM, WM) последнего недопустимого режима.
@@ -90,6 +97,8 @@ impl Maria {
             write_mode: false,
             cells: [0; CELLS],
             shown: [0; CELLS],
+            drawn_x: 0,
+            pending: Vec::new(),
             unsupported_bytes: 0,
             last_unsupported: None,
         }
@@ -104,7 +113,10 @@ impl Maria {
     pub fn read(&self, reg: u8) -> u8 {
         match reg & 0x3F {
             0x28 => (self.vblank as u8) << 7,
-            _ => 0,
+            // WSYNC, DPPH, DPPL, CHARBASE и CTRL — только для записи
+            0x24 | 0x2C | 0x30 | 0x34 | 0x3C => 0,
+            // палитры и фон читаются
+            r => self.regs[r as usize],
         }
     }
 
@@ -120,24 +132,44 @@ impl Maria {
         self.shown.fill(0);
     }
 
-    /// Строит одну строку и записывает её в `row` (RGBA, `SCREEN_W * 4` байт).
-    pub fn render_line(&mut self, mem: &Memory, row: &mut [u8], palette: &Palette) -> LineInfo {
+    /// Начало строки развёртки: на экран ещё ничего не выведено.
+    pub fn begin_line(&mut self) {
+        self.drawn_x = 0;
+    }
+
+    /// Запись процессора в регистр MARIA. Вступает в силу после окончания инструкции
+    /// (`commit_writes`): до неё нужно успеть дорисовать пиксели строки старыми значениями.
+    pub fn queue_write(&mut self, reg: u8, val: u8) {
+        self.pending.push((reg, val));
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn commit_writes(&mut self) {
+        for (reg, val) in self.pending.drain(..) {
+            self.regs[(reg & 0x3F) as usize] = val;
+        }
+    }
+
+    /// DMA одной строки: читает списки отображения и строит линейный буфер СЛЕДУЮЩЕЙ строки.
+    /// Процессор на это время остановлен; сколько — в `LineInfo::dma_clocks`.
+    pub fn dma_line(&mut self, mem: &Memory) -> LineInfo {
         let mut info = LineInfo::default();
         let ctrl = self.regs[CTRL];
 
-        // На экран идёт то, что построено на предыдущей строке, с текущими палитрой и режимом чтения
-        self.blit(row, palette, ctrl);
-
         self.cells.fill(0);
         if self.enabled && (ctrl & 0x60) == 0x40 {
-            let mut clocks = 16u32; // запуск DMA
+            // запуск DMA (до 9 тактов) и остановка (7 тактов) — в худшем случае 16
+            let mut clocks = 16u32;
             if self.zone_left == 0 {
                 self.load_zone(mem, &mut info);
             }
             clocks += self.walk_display_list(mem, ctrl);
 
-            // Последняя строка зоны: остановка DMA и чтение следующей записи DLL.
-            // Флаг DLI следующей зоны вызывает прерывание сразу после этого DMA.
+            // Последняя строка зоны: остановка дольше (13 тактов вместо 7) и чтение следующей
+            // записи DLL. Флаг DLI следующей зоны вызывает прерывание сразу после этого DMA.
             if self.zone_left == 1 {
                 clocks += 6;
                 if mem.peek(self.dll) & 0x80 != 0 {
@@ -148,19 +180,59 @@ impl Maria {
             self.zone_left -= 1;
             self.offset = self.offset.wrapping_sub(1) & 0x0F;
 
-            info.dma_cycles = if clocks >= MAX_DMA_CLOCKS {
-                crate::CYCLES_PER_LINE as u32 // MARIA заняла всю строку — процессор стоит
-            } else {
-                (clocks + 3) / 4
-            };
+            info.dma_clocks = clocks.min(MAX_DMA_CLOCKS);
         }
 
         if ctrl & 3 == 1 {
             self.unsupported_bytes = self.unsupported_bytes.wrapping_add(1);
             self.last_unsupported = Some((1, self.write_mode));
         }
-        self.shown = self.cells;
         info
+    }
+
+    /// Дорисовывает пиксели строки с уже выведенных до `upto` (не включая) по ТЕКУЩИМ значениям
+    /// палитры, фона и CTRL. Вызывается перед записью в эти регистры и в конце строки.
+    pub fn flush(&mut self, row: &mut [u8], palette: &Palette, upto: usize) {
+        let upto = upto.min(SCREEN_W);
+        if upto <= self.drawn_x {
+            return;
+        }
+        let ctrl = self.regs[CTRL];
+        let bg = self.regs[BACKGRND];
+        let rm = ctrl & 3;
+        let color_kill = ctrl & 0x80 != 0;
+
+        for p in self.drawn_x..upto {
+            let c = self.shown[p / 2];
+            let d = match (rm, p & 1) {
+                // 160A/160B: оба пикселя ячейки одинаковые
+                (0 | 1, _) => c,
+                // 320B/320D: биты палитры P1 P0 становятся младшими битами цвета
+                (2, 0) => (c & 0x10) | (c & 0x02) | ((c >> 3) & 1),
+                (2, _) => (c & 0x10) | ((c << 1) & 0x02) | ((c >> 2) & 1),
+                // 320A/320C: каждый пиксель — один бит цвета, цвет 0 или 2
+                (_, 0) => (c & 0x1C) | (c & 0x02),
+                (_, _) => (c & 0x1C) | ((c << 1) & 0x02),
+            };
+            let mut color = if d & 3 == 0 { bg } else { self.regs[BACKGRND + d as usize] };
+            if color_kill {
+                color &= 0x0F; // нет цветовой вспышки — остаётся только яркость
+            }
+            let rgb = palette[color as usize];
+            let o = p * 4;
+            row[o] = rgb[0];
+            row[o + 1] = rgb[1];
+            row[o + 2] = rgb[2];
+            row[o + 3] = 255;
+        }
+        self.drawn_x = upto;
+    }
+
+    /// Конец строки: доводит вывод до правого края; построенный DMA буфер уходит на экран
+    /// на следующей строке.
+    pub fn finish_line(&mut self, row: &mut [u8], palette: &Palette) {
+        self.flush(row, palette, SCREEN_W);
+        self.shown = self.cells;
     }
 
     /// Читает запись DLL: [флаги+высота, адрес DL (старший, младший)].
@@ -210,7 +282,7 @@ impl Maria {
                 self.write_mode = b1 & 0x80 != 0;
                 let r = (b3 >> 5, 32 - (b3 & 0x1F) as usize, mem.peek(p.wrapping_add(4)), b1 & 0x20 != 0);
                 p = p.wrapping_add(5);
-                clocks += 10;
+                clocks += 12; // 5-байтовый заголовок: 12 тактов MARIA (4-байтовый — 8)
                 r
             } else {
                 // 4-байтовый заголовок: адрес.lo, палитра+ширина, адрес.hi, x
@@ -279,42 +351,6 @@ impl Maria {
         }
     }
 
-    /// Выводит линейную RAM на экран по режиму чтения.
-    fn blit(&self, row: &mut [u8], palette: &Palette, ctrl: u8) {
-        let bg = self.regs[BACKGRND];
-        let rm = ctrl & 3;
-        let color_kill = ctrl & 0x80 != 0;
-
-        let color = |d: u8| -> [u8; 3] {
-            let mut c = if d & 3 == 0 { bg } else { self.regs[BACKGRND + d as usize] };
-            if color_kill {
-                c &= 0x0F; // нет цветовой вспышки — остаётся только яркость
-            }
-            palette[c as usize]
-        };
-
-        for (i, &c) in self.shown.iter().enumerate() {
-            let (d0, d1) = match rm {
-                // 160A/160B: оба пикселя одинаковые
-                0 | 1 => (c, c),
-                // 320B/320D: биты палитры P1 P0 становятся младшими битами цвета
-                2 => (
-                    (c & 0x10) | (c & 0x02) | ((c >> 3) & 1),
-                    (c & 0x10) | ((c << 1) & 0x02) | ((c >> 2) & 1),
-                ),
-                // 320A/320C: каждый пиксель — один бит цвета, цвет 0 или 2
-                _ => ((c & 0x1C) | (c & 0x02), (c & 0x1C) | ((c << 1) & 0x02)),
-            };
-            for (k, d) in [d0, d1].into_iter().enumerate() {
-                let rgb = color(d);
-                let o = (i * 2 + k) * 4;
-                row[o] = rgb[0];
-                row[o + 1] = rgb[1];
-                row[o + 2] = rgb[2];
-                row[o + 3] = 255;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -354,6 +390,79 @@ mod tests {
         [row[x * 4], row[x * 4 + 1], row[x * 4 + 2]]
     }
 
+    /// Выводит строку целиком при заданном CTRL.
+    fn show(m: &mut Maria, row: &mut [u8], pal: &Palette, ctrl: u8) {
+        m.write(0x3C, ctrl);
+        m.begin_line();
+        m.flush(row, pal, SCREEN_W);
+    }
+
+    #[test]
+    fn register_change_mid_line_affects_only_pixels_to_the_right() {
+        let pal = palette::ntsc();
+        let mut m = Maria::new();
+        m.write(0x20, 0x92);
+        let mut row = vec![0u8; SCREEN_W * 4];
+        m.begin_line();
+        m.flush(&mut row, &pal, 100); // левая часть — старым фоном
+        m.queue_write(0x20, 0x1E);
+        assert!(m.has_pending());
+        assert_eq!(m.reg(0x20), 0x92); // запись ещё не вступила в силу
+        m.commit_writes();
+        assert!(!m.has_pending());
+        m.flush(&mut row, &pal, SCREEN_W);
+        assert_eq!(rgb(&row, 99), pal[0x92]);
+        assert_eq!(rgb(&row, 100), pal[0x1E]);
+        assert_eq!(rgb(&row, 319), pal[0x1E]);
+    }
+
+    #[test]
+    fn dma_cost_uses_documented_sizes() {
+        // Список отображения в RAM: зона из 16 строк (не последняя строка), один заголовок
+        // с одним байтом графики. По руководству: запуск + остановка 16, 4-байтовый заголовок 8,
+        // 5-байтовый 12, чтение графики 3 (такты MARIA 7.16 МГц).
+        let cost = |header: &[u8]| {
+            let mut mem = Memory::new();
+            for (i, b) in [0x0Fu8, 0x18, 0x40].iter().enumerate() {
+                mem.write(0x1800 + i as u16, *b); // DLL: 16 строк, DL на $1840
+            }
+            for (i, b) in header.iter().enumerate() {
+                mem.write(0x1840 + i as u16, *b);
+            }
+            let mut m = Maria::new();
+            m.write(0x2C, 0x18); // DPPH
+            m.write(0x30, 0x00); // DPPL
+            m.write(0x3C, 0x40); // DMA включён
+            m.start_frame();
+            m.dma_line(&mem).dma_clocks
+        };
+        // 4 байта: адрес.lo, палитра 0 + ширина 1, адрес.hi, x; затем конец списка
+        assert_eq!(cost(&[0x00, 0x1F, 0x19, 0x00, 0x00, 0x00]), 16 + 8 + 3);
+        // 5 байт: адрес.lo, режим, адрес.hi, палитра 0 + ширина 1, x; затем конец списка
+        assert_eq!(cost(&[0x00, 0x40, 0x19, 0x1F, 0x00, 0x00, 0x00]), 16 + 12 + 3);
+        // пустой список — только запуск и остановка
+        assert_eq!(cost(&[0x00, 0x00]), 16);
+    }
+
+    #[test]
+    fn last_line_of_a_zone_costs_six_more_and_dli_adds_seventeen() {
+        let mut mem = Memory::new();
+        // зона из одной строки, за ней зона с флагом DLI
+        for (i, b) in [0x00u8, 0x18, 0x40, 0x80, 0x18, 0x40].iter().enumerate() {
+            mem.write(0x1800 + i as u16, *b);
+        }
+        mem.write(0x1840, 0x00);
+        mem.write(0x1841, 0x00); // пустой список
+        let mut m = Maria::new();
+        m.write(0x2C, 0x18);
+        m.write(0x30, 0x00);
+        m.write(0x3C, 0x40);
+        m.start_frame();
+        let info = m.dma_line(&mem);
+        assert_eq!(info.dma_clocks, 16 + 6 + 17);
+        assert!(info.nmi);
+    }
+
     #[test]
     fn read_modes_split_cells_into_pixels() {
         let pal = palette::ntsc();
@@ -366,20 +475,20 @@ mod tests {
 
         // 320A (RM=3): ячейка P=001, C=11 → оба пикселя "палитра 1, цвет 2"
         m.shown[0] = 0b00111;
-        m.blit(&mut row, &pal, 0x03);
+        show(&mut m, &mut row, &pal, 0x03);
         assert_eq!(rgb(&row, 0), pal[0x46]);
         assert_eq!(rgb(&row, 1), pal[0x46]);
 
         // 320D/320B (RM=2): P1 P0 → младшие биты цвета; ячейка P=010, C=10:
         // пиксель 0: цвет (C1, P1) = (1, 1) = 3, пиксель 1: (C0, P0) = (0, 0) = 0 → фон
         m.shown[0] = 0b01010;
-        m.blit(&mut row, &pal, 0x02);
+        show(&mut m, &mut row, &pal, 0x02);
         assert_eq!(rgb(&row, 0), pal[0xCA]);
         assert_eq!(rgb(&row, 1), pal[0x92]);
 
         // 160 (RM=0): обе точки одинаковые
         m.shown[0] = 0b00010; // палитра 0, цвет 2
-        m.blit(&mut row, &pal, 0x00);
+        show(&mut m, &mut row, &pal, 0x00);
         assert_eq!(rgb(&row, 0), pal[0x1E]);
         assert_eq!(rgb(&row, 1), pal[0x1E]);
     }
@@ -390,7 +499,7 @@ mod tests {
         let mut m = Maria::new();
         m.write(0x20, 0x92);
         let mut row = vec![0u8; SCREEN_W * 4];
-        m.blit(&mut row, &pal, 0x80);
+        show(&mut m, &mut row, &pal, 0x80);
         assert_eq!(rgb(&row, 0), pal[0x02]);
     }
 }

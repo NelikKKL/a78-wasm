@@ -27,6 +27,7 @@
 pub mod bindings;
 pub mod cart;
 pub mod cpu;
+pub mod db;
 pub mod input;
 pub mod maria;
 pub mod palette;
@@ -203,12 +204,65 @@ pub struct DebugInfo {
     pub last_unsupported_mode: Option<(u8, bool)>,
 }
 
+/// Тактов MARIA (7.16 МГц) в строке развёртки: 4 на такт процессора.
+const LINE_CLOCKS: i32 = CYCLES_PER_LINE * 4;
+/// DMA начинается через 7 тактов процессора после начала строки; до этого процессор свободен
+/// (по официальному руководству — как раз хватает сменить цвет или CTRL до начала DMA).
+const DMA_START_CLOCK: i32 = 7 * 4;
+/// Видимые 320 пикселей выводятся в последние 320 тактов MARIA строки, до них — гашение.
+const DISPLAY_START_CLOCK: i32 = LINE_CLOCKS - SCREEN_W as i32;
+
+/// Время внутри строки в тактах MARIA.
+struct LineClock {
+    now: i32,
+    /// Остаток тактов MARIA, не составивший целого такта процессора.
+    rem: u32,
+}
+
+impl LineClock {
+    /// Время идёт (процессор остановлен или выполняет инструкцию): продвигаем RIOT и звук.
+    fn pass(&mut self, sys: &mut System, clocks: i32) {
+        if clocks <= 0 {
+            return;
+        }
+        self.now += clocks;
+        self.rem += clocks as u32;
+        sys.advance(self.rem / 4);
+        self.rem %= 4;
+    }
+
+    fn idle_until(&mut self, sys: &mut System, target: i32) {
+        if self.now < target {
+            let d = target - self.now;
+            self.pass(sys, d);
+        }
+    }
+}
+
+/// Выполняет инструкции, пока не дойдёт до `limit` или процессор не встанет на WSYNC.
+/// Записи в регистры MARIA вступают в силу после инструкции, а пиксели строки левее луча
+/// к этому моменту дорисовываются прежними значениями палитры и CTRL.
+fn run_cpu(cpu: &mut Cpu, sys: &mut System, palette: &Palette, clock: &mut LineClock, limit: i32, row: &mut [u8]) {
+    while clock.now < limit && !sys.wsync {
+        let clocks = cpu.step(sys) as i32 * 4 + sys.take_slow_clocks() as i32;
+        clock.pass(sys, clocks);
+        if sys.maria.has_pending() {
+            // запись происходит на последнем такте инструкции
+            let x = (clock.now - DISPLAY_START_CLOCK).clamp(0, SCREEN_W as i32) as usize;
+            sys.maria.flush(row, palette, x);
+            sys.maria.commit_writes();
+        }
+    }
+}
+
 pub struct Emulator {
     cpu: Cpu,
     sys: System,
     frame: FrameBuffer,
     palette: Palette,
+    /// Такты MARIA, на которые последняя инструкция кадра зашла в следующую строку.
     carry: i32,
+    clock_rem: u32,
     frames: u64,
     nmi_count: u64,
     region: Region,
@@ -225,6 +279,7 @@ impl Emulator {
             frame: FrameBuffer::new(SCREEN_H),
             palette: palette::ntsc(),
             carry: 0,
+            clock_rem: 0,
             frames: 0,
             nmi_count: 0,
             region: Region::Ntsc,
@@ -283,6 +338,7 @@ impl Emulator {
         self.sys.reset();
         self.cpu.reset(&mut self.sys);
         self.carry = 0;
+        self.clock_rem = 0;
     }
 
     pub fn is_ready(&self) -> bool {
@@ -357,63 +413,59 @@ impl Emulator {
             return;
         }
         self.sys.sync_ports();
-        let mut carry = self.carry;
 
         let lines = self.region.lines();
         let height = self.frame.height;
         let dma_lines = self.region.dma_lines();
+        let (cpu, sys, palette) = (&mut self.cpu, &mut self.sys, &self.palette);
+        let mut clock = LineClock { now: self.carry, rem: self.clock_rem };
+
         for line in 0..lines {
             let active = (ACTIVE_START..ACTIVE_START + dma_lines).contains(&line);
-            self.sys.maria.vblank = !active;
+            sys.maria.vblank = !active;
             if line == ACTIVE_START {
-                self.sys.maria.start_frame();
+                sys.maria.start_frame();
             }
+            sys.maria.begin_line();
+            sys.wsync = false;
 
-            let mut dma = 0i32;
+            let y = line.wrapping_sub(ACTIVE_START);
+            let row: &mut [u8] = if active && y < height {
+                let off = y * SCREEN_W * 4;
+                &mut self.frame.pixels[off..off + SCREEN_W * 4]
+            } else {
+                &mut self.scratch[..]
+            };
+
+            // 1) первые 7 тактов процессора строки MARIA ещё не вмешивается
+            run_cpu(cpu, sys, palette, &mut clock, DMA_START_CLOCK, row);
+            clock.idle_until(sys, DMA_START_CLOCK);
+
+            // 2) DMA: процессор остановлен, MARIA строит буфер следующей строки;
+            //    прерывание DLI приходит сразу после него
             let mut nmi = false;
             if active {
-                let y = line - ACTIVE_START;
-                let row = if y < height {
-                    let off = y * SCREEN_W * 4;
-                    &mut self.frame.pixels[off..off + SCREEN_W * 4]
-                } else {
-                    &mut self.scratch[..]
-                };
-                let info = self.sys.maria.render_line(&self.sys.mem, row, &self.palette);
-                dma = info.dma_cycles as i32;
+                let info = sys.maria.dma_line(&sys.mem);
+                clock.pass(sys, info.dma_clocks as i32);
                 nmi = info.nmi;
             }
-
-            self.sys.advance(dma as u32);
             if nmi {
                 self.nmi_count += 1;
-                let c = self.cpu.nmi(&mut self.sys);
-                self.sys.advance(c);
-                carry -= c as i32;
+                let cycles = cpu.nmi(sys) as i32;
+                clock.pass(sys, cycles * 4);
             }
 
-            // Процессор получает остаток строки; WSYNC отдаёт её целиком.
-            self.sys.wsync = false;
-            let mut budget = CYCLES_PER_LINE - dma + carry;
-            while budget > 0 {
-                let c = self.cpu.step(&mut self.sys) as i32;
-                self.sys.advance(c as u32);
-                budget -= c;
-                if self.sys.wsync {
-                    break;
-                }
+            // 3) остаток строки; WSYNC отдаёт его целиком
+            run_cpu(cpu, sys, palette, &mut clock, LINE_CLOCKS, row);
+            clock.idle_until(sys, LINE_CLOCKS);
+            if active {
+                sys.maria.finish_line(row, palette);
             }
-            if self.sys.wsync {
-                if budget > 0 {
-                    self.sys.advance(budget as u32);
-                }
-                carry = 0;
-            } else {
-                carry = budget.max(-CYCLES_PER_LINE);
-            }
+            clock.now -= LINE_CLOCKS;
         }
 
-        self.carry = carry;
+        self.carry = clock.now;
+        self.clock_rem = clock.rem;
         self.frames += 1;
     }
 
@@ -537,6 +589,62 @@ mod tests {
         assert_eq!(d.unofficial_ops, 0);
         assert_eq!(d.unsupported_gfx_bytes, 0);
         assert!(d.maria_enabled);
+    }
+
+    /// Каждую строку: WSYNC, фон = $92, 56 тактов NOP, фон = $1E. Запись во второй раз приходится на
+    /// 66-й такт строки (264-й такт MARIA), то есть на пиксель 264 - 136 = 128.
+    #[test]
+    fn background_write_in_the_middle_of_a_line_splits_that_line() {
+        let pal = palette::ntsc();
+        let mut rom = vec![0xEAu8; 0x4000];
+        let mut code = vec![0x78, 0xD8, 0xA2, 0xFF, 0x9A]; // SEI CLD LDX #$FF TXS
+        code.extend([0x85, 0x24, 0xA9, 0x92, 0x85, 0x20]); // L: STA WSYNC ; BACKGRND = $92
+        for _ in 0..28 {
+            code.push(0xEA); // 28 × NOP = 56 тактов
+        }
+        code.extend([0xA9, 0x1E, 0x85, 0x20, 0x4C, 0x05, 0xC0]); // BACKGRND = $1E ; JMP L
+        rom[..code.len()].copy_from_slice(&code);
+        rom[0x3FFA..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0]);
+
+        let mut emu = Emulator::new(Config::default());
+        emu.load_cartridge(&rom).unwrap();
+        for _ in 0..3 {
+            emu.run_frame();
+        }
+        for y in [40usize, 41, 100, 200] {
+            assert_eq!(px(&emu, 10, y), pal[0x92], "строка {y}: слева старый фон");
+            assert_eq!(px(&emu, 310, y), pal[0x1E], "строка {y}: справа новый фон");
+            let split = (0..SCREEN_W).find(|&x| px(&emu, x, y) != pal[0x92]).unwrap();
+            assert!((120..=136).contains(&split), "строка {y}: граница на x = {split}");
+        }
+    }
+
+    /// Запись, сделанная в первые 7 тактов строки (до начала DMA и до видимой части),
+    /// действует на всю эту же строку, а не на следующую.
+    #[test]
+    fn background_write_at_the_start_of_a_line_applies_to_the_whole_line() {
+        let pal = palette::ntsc();
+        let mut rom = vec![0xEAu8; 0x4000];
+        // L: STA WSYNC ; LDA #$1E ; STA BACKGRND ; STA WSYNC ; LDA #$92 ; STA BACKGRND ; JMP L
+        let code = [
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0x85, 0x24, 0xA9, 0x1E, 0x85, 0x20, 0x85, 0x24, 0xA9, 0x92, 0x85, 0x20,
+            0x4C, 0x05, 0xC0,
+        ];
+        rom[..code.len()].copy_from_slice(&code);
+        rom[0x3FFA..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0]);
+
+        let mut emu = Emulator::new(Config::default());
+        emu.load_cartridge(&rom).unwrap();
+        for _ in 0..3 {
+            emu.run_frame();
+        }
+        // строки целиком одного цвета и чередуются
+        for y in 60..70usize {
+            let left = px(&emu, 0, y);
+            assert_eq!(left, px(&emu, 319, y), "строка {y} должна быть одного цвета");
+            assert!(left == pal[0x1E] || left == pal[0x92]);
+            assert_ne!(left, px(&emu, 0, y + 1), "соседние строки должны отличаться");
+        }
     }
 
     /// 128 КБ без заголовка: SuperGame, код в последнем банке.

@@ -53,7 +53,8 @@ impl Memory {
         match addr {
             0x0040..=0x00FF | 0x0140..=0x01FF => Some(0x800 + addr as usize),
             0x1800..=0x27FF => Some(addr as usize - 0x1800),
-            0x2800..=0x3FFF => Some((addr as usize - 0x2800) % 0x1000),
+            // по документации 7800 блок $2000–$27FF (а не $1800) повторяется на $2800, $3000 и $3800
+            0x2800..=0x3FFF => Some(0x800 + (addr as usize & 0x7FF)),
             _ => None,
         }
     }
@@ -142,6 +143,8 @@ pub struct System {
     locked: bool,
     /// Выставляется записью в WSYNC: процессор простаивает до конца строки.
     pub wsync: bool,
+    /// Лишние такты MARIA (7.16 МГц) за обращения к медленным микросхемам — см. `take_slow_clocks`.
+    slow_clocks: u32,
 }
 
 impl System {
@@ -158,7 +161,15 @@ impl System {
             inptctrl: 0,
             locked: false,
             wsync: false,
+            slow_clocks: 0,
         }
+    }
+
+    /// Лишние такты MARIA (7.16 МГц), накопленные с прошлого вызова. TIA и 6532 не успевают за
+    /// процессором, и при обращении к ним он замедляется с 1.79 до 1.19 МГц: каждое такое
+    /// обращение длится на полтакта процессора (2 такта MARIA) дольше.
+    pub fn take_slow_clocks(&mut self) -> u32 {
+        std::mem::take(&mut self.slow_clocks)
     }
 
     /// Тактовая частота процессора для расчёта звука (зависит от региона).
@@ -182,6 +193,7 @@ impl System {
         self.inptctrl = 0;
         self.locked = false;
         self.wsync = false;
+        self.slow_clocks = 0;
         // С BIOS стартуем как настоящая консоль: BIOS сам включит MARIA и отключится.
         // Без BIOS имитируем состояние после его работы.
         let bios = self.mem.has_bios();
@@ -346,13 +358,20 @@ impl cpu::Bus for System {
             0x0000..=0x003F | 0x0100..=0x013F => {
                 let reg = (addr & 0x3F) as u8;
                 if reg < 0x20 {
+                    self.slow_clocks += 2;
                     self.tia_read(reg)
                 } else {
                     self.maria.read(reg)
                 }
             }
-            0x0280..=0x02FF => self.riot.read(addr),
-            0x0480..=0x04FF | 0x0580..=0x05FF => self.riot.ram_read(addr),
+            0x0280..=0x02FF => {
+                self.slow_clocks += 2;
+                self.riot.read(addr)
+            }
+            0x0480..=0x04FF | 0x0580..=0x05FF => {
+                self.slow_clocks += 2;
+                self.riot.ram_read(addr)
+            }
             _ => self.mem.peek(addr),
         }
     }
@@ -371,13 +390,65 @@ impl cpu::Bus for System {
                     0x24 => self.wsync = true,
                     _ => {}
                 }
-                if reg >= 0x20 {
-                    self.maria.write(reg, val);
+                if reg < 0x20 {
+                    self.slow_clocks += 2;
+                } else {
+                    // вступит в силу после инструкции, когда эмулятор дорисует пиксели старыми значениями
+                    self.maria.queue_write(reg, val);
                 }
             }
-            0x0280..=0x02FF => self.riot.write(addr, val),
-            0x0480..=0x04FF | 0x0580..=0x05FF => self.riot.ram_write(addr, val),
+            0x0280..=0x02FF => {
+                self.slow_clocks += 2;
+                self.riot.write(addr, val)
+            }
+            0x0480..=0x04FF | 0x0580..=0x05FF => {
+                self.slow_clocks += 2;
+                self.riot.ram_write(addr, val)
+            }
             _ => self.mem.write(addr, val),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Bus;
+
+    #[test]
+    fn tia_and_riot_accesses_are_slow_but_maria_and_ram_are_not() {
+        let mut s = System::new(48_000);
+        s.read(0x000C); // INPT4
+        assert_eq!(s.take_slow_clocks(), 2);
+        s.write(0x0280, 0);
+        s.read(0x0284);
+        assert_eq!(s.take_slow_clocks(), 4);
+        s.write(0x0020, 5); // MARIA
+        s.read(0x1800); // RAM
+        s.write(0x1800, 1);
+        assert_eq!(s.take_slow_clocks(), 0);
+    }
+
+    #[test]
+    fn ram_shadows_above_2800_repeat_the_2000_block() {
+        let mut s = System::new(48_000);
+        s.write(0x2000, 0xAB);
+        assert_eq!(s.read(0x2800), 0xAB);
+        assert_eq!(s.read(0x3000), 0xAB);
+        assert_eq!(s.read(0x3800), 0xAB);
+        s.write(0x1800, 0xCD); // а блок $1800 в зеркала не входит
+        assert_ne!(s.read(0x2800), 0xCD);
+        // нулевая страница и стек — тоже окна в эту RAM
+        s.write(0x0040, 0x5A);
+        assert_eq!(s.read(0x2040), 0x5A);
+    }
+
+    #[test]
+    fn maria_register_writes_wait_for_commit() {
+        let mut s = System::new(48_000);
+        s.write(0x0020, 0x55);
+        assert_eq!(s.maria.reg(0x20), 0);
+        s.maria.commit_writes();
+        assert_eq!(s.maria.reg(0x20), 0x55);
     }
 }
